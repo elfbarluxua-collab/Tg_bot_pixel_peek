@@ -1,20 +1,15 @@
-import asyncio
 import json
 import os
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+import telebot
+from telebot import types
 
 TOKEN = os.getenv("BOT_TOKEN", "ВАШ_ТОКЕН_БОТА")
 TASKS_FILE = "tasks.json"
 
-router = Router()
+bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
 
-
-class TaskStates(StatesGroup):
-    waiting_for_task_text = State()
+# Зберігаємо стан очікування тексту нової задачі по user_id
+waiting_for_task: set[int] = set()
 
 
 def load_tasks(user_id: int) -> list[dict]:
@@ -35,106 +30,112 @@ def save_tasks(user_id: int, tasks: list[dict]) -> None:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def build_tasks_menu(tasks: list[dict]) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = []
+def build_tasks_menu(tasks: list[dict]) -> types.InlineKeyboardMarkup:
+    markup = types.InlineKeyboardMarkup()
 
     for idx, task in enumerate(tasks):
         status = "✅" if task.get("done") else "⬜"
         text = task.get("title", "Без назви")
-        rows.append([
-            InlineKeyboardButton(
+        markup.add(
+            types.InlineKeyboardButton(
                 text=f"{status} {text}",
                 callback_data=f"toggle:{idx}",
             )
-        ])
+        )
 
-    rows.append([
-        InlineKeyboardButton(text="➕ Додати задачу", callback_data="add"),
-        InlineKeyboardButton(text="🗑 Прибрати виконані", callback_data="clear_done"),
-    ])
+    markup.row(
+        types.InlineKeyboardButton(text="➕ Додати задачу", callback_data="add"),
+        types.InlineKeyboardButton(text="🗑 Прибрати виконані", callback_data="clear_done"),
+    )
 
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    return markup
 
 
 def format_menu_text(tasks: list[dict]) -> str:
     if not tasks:
-        return "📋 <b>Меню задач</b>\n\nЗадач поки немає. Натисніть <b>«➕ Додати задачу»</b>, щоб створити першу."
+        return (
+            "📋 <b>Меню задач</b>\n\n"
+            "Задач поки немає. Натисніть <b>«➕ Додати задачу»</b>, щоб створити першу."
+        )
     done_count = sum(1 for t in tasks if t.get("done"))
-    return f"📋 <b>Меню задач</b> (виконано: {done_count}/{len(tasks)})\n\nНатисніть на задачу, щоб змінити її статус:"
-
-
-@router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    tasks = load_tasks(message.from_user.id)
-    await message.answer(
-        format_menu_text(tasks),
-        reply_markup=build_tasks_menu(tasks),
-        parse_mode="HTML",
+    return (
+        f"📋 <b>Меню задач</b> (виконано: {done_count}/{len(tasks)})\n\n"
+        "Натисніть на задачу, щоб змінити її статус:"
     )
 
 
-@router.callback_query(F.data.startswith("toggle:"))
-async def cb_toggle_task(callback: CallbackQuery) -> None:
-    idx = int(callback.data.split(":", maxsplit=1)[1])
-    tasks = load_tasks(callback.from_user.id)
+def send_tasks_menu(chat_id: int, user_id: int) -> None:
+    tasks = load_tasks(user_id)
+    bot.send_message(
+        chat_id,
+        format_menu_text(tasks),
+        reply_markup=build_tasks_menu(tasks),
+    )
+
+
+@bot.message_handler(commands=["start"])
+def cmd_start(message: types.Message) -> None:
+    waiting_for_task.discard(message.from_user.id)
+    send_tasks_menu(message.chat.id, message.from_user.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("toggle:"))
+def cb_toggle_task(call: types.CallbackQuery) -> None:
+    user_id = call.from_user.id
+    idx = int(call.data.split(":", maxsplit=1)[1])
+    tasks = load_tasks(user_id)
 
     if 0 <= idx < len(tasks):
         tasks[idx]["done"] = not tasks[idx].get("done", False)
-        save_tasks(callback.from_user.id, tasks)
+        save_tasks(user_id, tasks)
 
-    await callback.message.edit_text(
+    bot.edit_message_text(
         format_menu_text(tasks),
+        chat_id=call.message.chat.id,
+        message_id=call.message.message_id,
         reply_markup=build_tasks_menu(tasks),
-        parse_mode="HTML",
     )
-    await callback.answer()
+    bot.answer_callback_query(call.id)
 
 
-@router.callback_query(F.data == "add")
-async def cb_add_task(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.set_state(TaskStates.waiting_for_task_text)
-    await callback.message.answer("Введіть текст нової задачі:")
-    await callback.answer()
+@bot.callback_query_handler(func=lambda call: call.data == "add")
+def cb_add_task(call: types.CallbackQuery) -> None:
+    waiting_for_task.add(call.from_user.id)
+    bot.send_message(call.message.chat.id, "Введіть текст нової задачі:")
+    bot.answer_callback_query(call.id)
 
 
-@router.message(TaskStates.waiting_for_task_text)
-async def process_new_task(message: Message, state: FSMContext) -> None:
+@bot.callback_query_handler(func=lambda call: call.data == "clear_done")
+def cb_clear_done(call: types.CallbackQuery) -> None:
+    user_id = call.from_user.id
+    tasks = [t for t in load_tasks(user_id) if not t.get("done")]
+    save_tasks(user_id, tasks)
+
+    bot.edit_message_text(
+        format_menu_text(tasks),
+        chat_id=call.message.chat.id,
+        message_id=call.message.message_id,
+        reply_markup=build_tasks_menu(tasks),
+    )
+    bot.answer_callback_query(call.id, "Виконані задачі видалено")
+
+
+@bot.message_handler(func=lambda message: message.from_user.id in waiting_for_task)
+def process_new_task(message: types.Message) -> None:
+    user_id = message.from_user.id
     title = (message.text or "").strip()
+
     if not title:
-        await message.answer("Текст задачі не може бути порожнім. Спробуйте ще раз:")
+        bot.send_message(message.chat.id, "Текст задачі не може бути порожнім. Спробуйте ще раз:")
         return
-
-    tasks = load_tasks(message.from_user.id)
+    tasks = load_tasks(user_id)
     tasks.append({"title": title, "done": False})
-    save_tasks(message.from_user.id, tasks)
-    await state.clear()
+    save_tasks(user_id, tasks)
+    waiting_for_task.discard(user_id)
 
-    await message.answer(
-        format_menu_text(tasks),
-        reply_markup=build_tasks_menu(tasks),
-        parse_mode="HTML",
-    )
-
-
-@router.callback_query(F.data == "clear_done")
-async def cb_clear_done(callback: CallbackQuery) -> None:
-    tasks = [t for t in load_tasks(callback.from_user.id) if not t.get("done")]
-    save_tasks(callback.from_user.id, tasks)
-    await callback.message.edit_text(
-        format_menu_text(tasks),
-        reply_markup=build_tasks_menu(tasks),
-        parse_mode="HTML",
-    )
-    await callback.answer("Виконані задачі видалено")
-
-
-async def main() -> None:
-    bot = Bot(token=TOKEN)
-    dp = Dispatcher()
-    dp.include_router(router)
-    await dp.start_polling(bot)
+    send_tasks_menu(message.chat.id, user_id)
 
 
 if name == "main":
-    asyncio.run(main())
+    print("Бот запущений...")
+    bot.infinity_polling(skip_pending=True)
